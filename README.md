@@ -29,6 +29,13 @@ sensitive information unless that is appropriate for your Firebase project.
 App Check enforcement must be enabled in the Firebase console after configuring
 the provider.
 
+Lecture recordings are saved in this browser's IndexedDB and remain available
+after a refresh. Transcription requires a connection and the optional FastAPI
+service below; when offline, audio stays on the device until you reconnect.
+Uploaded audio is temporarily stored by the API, sent to Gemini for
+transcription, and deleted when the request completes. Set appropriate retention
+and access controls for your deployment.
+
 ## Local setup
 
 1. Clone the repository and enter the project:
@@ -45,7 +52,9 @@ the provider.
    ```
 
 3. Copy `.env.example` to `.env.local` and fill in the Firebase Web app values
-   and reCAPTCHA Enterprise site key:
+   and reCAPTCHA Enterprise site key. The transcription API loads its server
+   settings from the process environment, `.env.local`, or `.env` in the
+   repository root (`.env.local` takes precedence):
 
    ```sh
    cp .env.example .env.local
@@ -69,6 +78,34 @@ the provider.
    enable **Prompt API for Gemini Nano**, and restart Chrome. The first use may
    need to download the Gemini Nano model. If the flag or model is unavailable,
    the app automatically uses Firebase AI Logic when configured, then Demo.
+
+## Audio transcription API
+
+The browser can record or upload MP3, WAV, M4A, and WebM audio. To enable
+transcription, install the Python service dependencies and start the API in a
+second terminal:
+
+```powershell
+python -m pip install -r api\requirements.txt
+python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
+
+Set `GEMINI_API_KEY` in `.env.local` or `.env` (without a `VITE_` prefix), or
+provide it through the server environment. Never commit the key or expose it
+through a Vite variable. In another terminal, run `npm run dev`. Vite forwards
+`/api` requests to `SCRIBEEDGE_API_TARGET` from the env files, defaulting to
+`http://127.0.0.1:8000`. The API
+defaults to the `gemini-transcribe-1` model and uses a smart-transcription
+instruction to clean up filler words while preserving meaning. Configure
+`GEMINI_TRANSCRIPTION_MODEL` to override the model,
+`MAX_AUDIO_SIZE_MB` (default `50`) to limit upload size, and
+`MAX_AUDIO_DURATION_SECONDS` (default `1800`) to limit recording length.
+Configure `VITE_TRANSCRIPTION_API_BASE_URL` to call a deployed API directly
+(leave it blank to use the same-origin `/api` route). For cross-origin calls,
+also set `TRANSCRIPTION_ALLOWED_ORIGINS` on FastAPI to the frontend origin.
+Alternatively, route `/api` to FastAPI through your production reverse proxy.
+The deployment target is environment-specific; apply your normal
+authentication, rate limiting, and HTTPS controls.
 
 For local development with App Check, the app enables Firebase's debug-token
 support on localhost. Safelist the token shown in the browser console in the

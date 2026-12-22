@@ -93,6 +93,21 @@ h1, h2, h3, p { margin-top: 0; }
 .panel { min-width: 0; min-height: 456px; overflow: hidden; border: 1px solid #e8ebe5; border-radius: 14px; background: rgba(255, 255, 255, .9); box-shadow: 0 7px 25px rgba(54, 72, 53, .035); }
 .input-panel { display: flex; flex-direction: column; padding: 23px 23px 17px; }
 .result-panel { display: flex; flex-direction: column; padding: 23px 23px 17px; }
+.recording-panel { min-height: 0; margin-bottom: 17px; padding: 20px 23px 16px; }
+.recording-state { padding: 5px 9px; border: 1px solid #e1ece1; border-radius: 20px; color: #4e8159; background: #f2f8f1; font-size: 9px; font-weight: 600; }
+.recording-state.is-recording { border-color: #f0dfda; color: #a44c3f; background: #fff8f6; }
+.recording-controls, .recording-actions, .recording-buttons { display: flex; align-items: center; }
+.recording-controls { justify-content: space-between; gap: 16px; margin-top: 12px; }
+.recording-buttons { gap: 8px; }
+.recording-timer { min-width: 62px; color: #343a34; font-variant-numeric: tabular-nums; font-family: Manrope, sans-serif; font-size: 22px; font-weight: 700; letter-spacing: 1px; }
+.recording-buttons .clear-button { min-width: 68px; height: 34px; border: 1px solid #e5e9e2; background: #fff; }
+.recording-buttons .primary-button, .recording-actions .primary-button { min-width: 0; height: 34px; }
+.recording-actions { justify-content: space-between; gap: 12px; margin-top: 12px; }
+.upload-button { display: inline-flex; min-height: 34px; align-items: center; padding: 0 11px; border: 1px solid #e5e9e2; border-radius: 8px; color: #598568; background: #fff; font-size: 10px; font-weight: 600; cursor: pointer; }
+.upload-button:hover { border-color: #bdd2c0; color: #245c3e; background: #f8faf6; }
+.recording-panel audio { display: block; width: 100%; height: 38px; margin-top: 12px; }
+.recording-panel .message-region { min-height: 0; }
+.recording-panel .message-region:not(:empty) { padding-top: 9px; }
 .panel-heading { display: flex; min-height: 51px; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .panel-kicker { margin-bottom: 7px; color: #98a096; font-size: 8px; font-weight: 700; letter-spacing: 1.25px; }
 .panel-kicker span { padding: 0 3px; color: #c5cac2; }
@@ -193,6 +208,7 @@ textarea:focus { border-color: #9cbea0; box-shadow: 0 0 0 3px #edf5ed; }
   .workspace-grid { grid-template-columns: 1fr; }
   .panel { min-height: 405px; }
   .input-panel, .result-panel { padding: 20px; }
+  .recording-panel { min-height: 0; padding: 18px 20px 14px; }
   textarea { min-height: 210px; }
   .result-empty { min-height: 288px; }
 }
@@ -205,9 +221,14 @@ textarea:focus { border-color: #9cbea0; box-shadow: 0 0 0 3px #edf5ed; }
   .intro h1 { font-size: 33px; letter-spacing: -1.7px; }
   .intro > p { font-size: 12px; }
   .panel { border-radius: 11px; }
+  .recording-panel { padding-right: 15px; padding-left: 15px; }
   .input-panel, .result-panel { padding-right: 15px; padding-left: 15px; }
   .clear-button { width: 34px; padding: 0; font-size: 0; }
   .primary-button { min-width: 0; gap: 6px; padding: 0 9px; font-size: 9px; }
+  .recording-buttons { gap: 5px; }
+  .recording-buttons .clear-button { min-width: 56px; padding: 0 7px; }
+  .recording-actions { align-items: stretch; flex-wrap: wrap; }
+  .recording-actions .primary-button { flex: 1; }
   .page-footer { align-items: flex-start; flex-direction: column; gap: 7px; }
 }
 

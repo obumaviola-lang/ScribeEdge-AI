@@ -4,6 +4,12 @@ import "./styles.css";
 const MAX_NOTE_LENGTH = 30000;
 const NOTES_STORAGE_KEY = "scribeedge-notes";
 const TAKEAWAY_STORAGE_KEY = "scribeedge-takeaway";
+const AUDIO_DATABASE_NAME = "scribeedge-audio";
+const AUDIO_STORE_NAME = "recordings";
+const AUDIO_RECORDING_KEY = "latest";
+const ACCEPTED_AUDIO_EXTENSIONS = /\.(mp3|wav|m4a|webm)$/i;
+const TRANSCRIPTION_API_BASE_URL =
+  (import.meta.env.VITE_TRANSCRIPTION_API_BASE_URL || "").replace(/\/+$/, "");
 const SAMPLE_NOTES = `Product sync — Tuesday
 
 We need to get the beta into 20 customer hands by the end of the month. Maya said onboarding is the biggest blocker: the first-run flow has too many steps, and two people dropped before connecting their workspace. She'll sketch a simpler version by Thursday.
@@ -36,7 +42,16 @@ const elements = {
   inferenceBadge: document.querySelector("#inference-badge"),
   inferenceLabel: document.querySelector("#inference-label"),
   copyButton: document.querySelector("#copy-button"),
-  downloadButton: document.querySelector("#download-button")
+  downloadButton: document.querySelector("#download-button"),
+  recordButton: document.querySelector("#record-button"),
+  pauseButton: document.querySelector("#pause-button"),
+  stopButton: document.querySelector("#stop-button"),
+  audioFile: document.querySelector("#audio-file"),
+  audioPreview: document.querySelector("#audio-preview"),
+  recordingTimer: document.querySelector("#recording-timer"),
+  recordingState: document.querySelector("#recording-state"),
+  recordingMessage: document.querySelector("#recording-message"),
+  transcribeButton: document.querySelector("#transcribe-button")
 };
 
 let model = null;
@@ -46,6 +61,308 @@ let firebaseConfigured = false;
 let appCheckEnabled = false;
 let busy = false;
 let hasSavedTakeaway = false;
+let recorder = null;
+let recordingStream = null;
+let finalizingRecording = false;
+let recordingChunks = [];
+let recordingStartedAt = 0;
+let elapsedSeconds = 0;
+let recordingTimerId = null;
+let recordingSaveQueue = Promise.resolve();
+let savedAudio = null;
+let audioPreviewUrl = null;
+let transcribing = false;
+
+function openAudioDatabase() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(AUDIO_DATABASE_NAME, 1);
+    request.addEventListener("upgradeneeded", () => {
+      request.result.createObjectStore(AUDIO_STORE_NAME);
+    });
+    request.addEventListener("success", () => resolve(request.result), { once: true });
+    request.addEventListener("error", () => reject(request.error), { once: true });
+  });
+}
+
+async function storeAudioRecording(recording) {
+  const database = await openAudioDatabase();
+  try {
+    await new Promise((resolve, reject) => {
+      const transaction = database.transaction(AUDIO_STORE_NAME, "readwrite");
+      transaction.objectStore(AUDIO_STORE_NAME).put(recording, AUDIO_RECORDING_KEY);
+      transaction.addEventListener("complete", resolve, { once: true });
+      transaction.addEventListener("error", () => reject(transaction.error), { once: true });
+      transaction.addEventListener("abort", () => reject(transaction.error), { once: true });
+    });
+  } finally {
+    database.close();
+  }
+}
+
+async function readAudioRecording() {
+  const database = await openAudioDatabase();
+  try {
+    return await new Promise((resolve, reject) => {
+      const request = database.transaction(AUDIO_STORE_NAME, "readonly")
+        .objectStore(AUDIO_STORE_NAME).get(AUDIO_RECORDING_KEY);
+      request.addEventListener("success", () => resolve(request.result || null), { once: true });
+      request.addEventListener("error", () => reject(request.error), { once: true });
+    });
+  } finally {
+    database.close();
+  }
+}
+
+function formatDuration(seconds) {
+  const minutes = Math.floor(seconds / 60).toString().padStart(2, "0");
+  const remainder = Math.floor(seconds % 60).toString().padStart(2, "0");
+  return `${minutes}:${remainder}`;
+}
+
+function setRecordingMessage(message, kind = "info") {
+  elements.recordingMessage.textContent = message;
+  elements.recordingMessage.className = `message-region${kind ? ` ${kind}` : ""}`;
+}
+
+function setAudioPreview(blob, durationSeconds, fileName) {
+  if (audioPreviewUrl) URL.revokeObjectURL(audioPreviewUrl);
+  audioPreviewUrl = URL.createObjectURL(blob);
+  elements.audioPreview.src = audioPreviewUrl;
+  elements.audioPreview.hidden = false;
+  elements.recordingTimer.textContent = formatDuration(durationSeconds);
+  savedAudio = { blob, durationSeconds, fileName };
+  updateRecordingControls();
+}
+
+function updateRecordingControls() {
+  const recording = recorder?.state === "recording";
+  const paused = recorder?.state === "paused";
+  const hasActiveRecorder = recording || paused || finalizingRecording;
+  elements.recordButton.disabled = hasActiveRecorder || transcribing;
+  elements.pauseButton.disabled = !hasActiveRecorder || transcribing;
+  elements.pauseButton.textContent = paused ? "Resume" : "Pause";
+  elements.stopButton.disabled = !hasActiveRecorder || transcribing;
+  elements.audioFile.disabled = hasActiveRecorder || transcribing;
+  elements.transcribeButton.disabled = !savedAudio || hasActiveRecorder || transcribing || !navigator.onLine;
+  elements.recordingState.textContent = recording
+    ? "Recording"
+    : paused ? "Paused" : finalizingRecording ? "Saving audio"
+      : transcribing ? "Transcribing" : savedAudio ? "Saved on this device" : "Ready";
+  elements.recordingState.classList.toggle("is-recording", recording);
+}
+
+function setRecordingTime(seconds) {
+  elapsedSeconds = seconds;
+  elements.recordingTimer.textContent = formatDuration(seconds);
+}
+
+function selectRecordingMimeType() {
+  if (typeof MediaRecorder.isTypeSupported !== "function") return "";
+  const mimeTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+  return mimeTypes.find((mimeType) => MediaRecorder.isTypeSupported(mimeType)) || "";
+}
+
+async function persistRecording(blob, durationSeconds, fileName, showPreview = true) {
+  if (!blob.size) return;
+  const recording = { blob, durationSeconds, fileName, savedAt: Date.now() };
+  await storeAudioRecording(recording);
+  if (showPreview) {
+    setAudioPreview(blob, durationSeconds, fileName);
+  } else {
+    savedAudio = { blob, durationSeconds, fileName };
+  }
+}
+
+async function persistCurrentChunks(showPreview = true) {
+  if (!recordingChunks.length) return;
+  const mimeType = recorder?.mimeType || recordingChunks[0].type || "audio/webm";
+  const blob = new Blob(recordingChunks, { type: mimeType });
+  const durationSeconds = elapsedSeconds +
+    (recorder?.state === "recording"
+      ? Math.floor((Date.now() - recordingStartedAt) / 1000)
+      : 0);
+  await persistRecording(
+    blob,
+    durationSeconds,
+    `lecture.${mimeType.includes("mp4") ? "m4a" : "webm"}`,
+    showPreview
+  );
+}
+
+async function startRecording() {
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    setRecordingMessage("Audio recording isn't supported in this browser. You can upload an audio file instead.", "error");
+    return;
+  }
+
+  try {
+    recordingStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mimeType = selectRecordingMimeType();
+    recorder = new MediaRecorder(recordingStream, mimeType ? { mimeType } : undefined);
+    recordingChunks = [];
+    finalizingRecording = false;
+    setRecordingTime(0);
+    recordingStartedAt = Date.now();
+    recorder.addEventListener("dataavailable", (event) => {
+      if (!event.data.size) return;
+      recordingChunks.push(event.data);
+      recordingSaveQueue = recordingSaveQueue.then(() => persistCurrentChunks(false)).catch((error) => {
+        console.error("[ScribeEdge] Could not save the recording locally:", error);
+        setRecordingMessage("The recording couldn't be saved on this device.", "error");
+      });
+    });
+    recorder.addEventListener("stop", async () => {
+      window.clearInterval(recordingTimerId);
+      recordingTimerId = null;
+      recordingStream?.getTracks().forEach((track) => track.stop());
+      recordingStream = null;
+      try {
+        await recordingSaveQueue;
+        await persistCurrentChunks();
+        setRecordingMessage(navigator.onLine
+          ? "Recording saved on this device."
+          : "Saved offline — tap Transcribe when back online");
+      } catch (error) {
+        console.error("[ScribeEdge] Could not save the recording locally:", error);
+        setRecordingMessage("The recording couldn't be saved on this device.", "error");
+      } finally {
+        finalizingRecording = false;
+      }
+      updateRecordingControls();
+    });
+    recorder.start(1000);
+    recordingTimerId = window.setInterval(() => {
+      const currentSeconds = elapsedSeconds + Math.floor((Date.now() - recordingStartedAt) / 1000);
+      elements.recordingTimer.textContent = formatDuration(currentSeconds);
+    }, 250);
+    setRecordingMessage("Recording in progress. Your audio is saved on this device as you record.");
+    updateRecordingControls();
+  } catch (error) {
+    console.error("[ScribeEdge] Could not start audio recording:", error);
+    setRecordingMessage(`Microphone access failed: ${errorMessage(error)}`, "error");
+    recordingStream?.getTracks().forEach((track) => track.stop());
+    recordingStream = null;
+    updateRecordingControls();
+  }
+}
+
+function stopRecording() {
+  if (!recorder || !["recording", "paused"].includes(recorder.state)) return;
+  if (recorder.state === "recording") {
+    elapsedSeconds += Math.floor((Date.now() - recordingStartedAt) / 1000);
+  }
+  finalizingRecording = true;
+  window.clearInterval(recordingTimerId);
+  recordingTimerId = null;
+  setRecordingTime(elapsedSeconds);
+  recorder.stop();
+  updateRecordingControls();
+}
+
+async function getAudioDuration(blob) {
+  const url = URL.createObjectURL(blob);
+  try {
+    return await new Promise((resolve, reject) => {
+      const audio = new Audio();
+      audio.preload = "metadata";
+      audio.addEventListener("loadedmetadata", () => {
+        resolve(Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null);
+      }, { once: true });
+      audio.addEventListener("error", () => resolve(null), { once: true });
+      audio.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function handleAudioUpload(event) {
+  const [file] = event.currentTarget.files || [];
+  event.currentTarget.value = "";
+  if (!file) return;
+  if (!ACCEPTED_AUDIO_EXTENSIONS.test(file.name)) {
+    setRecordingMessage("Choose an MP3, WAV, M4A, or WebM audio file.", "error");
+    return;
+  }
+
+  try {
+    const durationSeconds = await getAudioDuration(file);
+    await persistRecording(file, durationSeconds, file.name);
+    setRecordingMessage(navigator.onLine
+      ? "Audio saved on this device and ready to transcribe."
+      : "Saved offline — tap Transcribe when back online");
+    updateRecordingControls();
+  } catch (error) {
+    console.error("[ScribeEdge] Could not save the selected audio:", error);
+    setRecordingMessage(`Audio couldn't be saved: ${errorMessage(error)}`, "error");
+  }
+}
+
+async function handleTranscribe() {
+  if (!savedAudio || transcribing) return;
+  if (!navigator.onLine) {
+    setRecordingMessage("Saved offline — tap Transcribe when back online");
+    return;
+  }
+
+  transcribing = true;
+  setRecordingMessage("Uploading audio for transcription...");
+  updateRecordingControls();
+  try {
+    const formData = new FormData();
+    formData.append("file", savedAudio.blob, savedAudio.fileName);
+    if (Number.isFinite(savedAudio.durationSeconds)) {
+      formData.append("duration_seconds", String(savedAudio.durationSeconds));
+    }
+    const response = await fetch(
+      `${TRANSCRIPTION_API_BASE_URL}/api/transcribe`,
+      { method: "POST", body: formData }
+    );
+    const result = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(result?.detail || `Transcription failed (${response.status}).`);
+    }
+    if (typeof result?.transcript !== "string" || !result.transcript.trim()) {
+      throw new Error("Transcription returned no text. Please try again.");
+    }
+    if (result.transcript.length > MAX_NOTE_LENGTH) {
+      throw new Error(`The transcript exceeds the ${MAX_NOTE_LENGTH.toLocaleString()} character note limit.`);
+    }
+
+    elements.notes.value = result.transcript.trim();
+    updateInputState();
+    saveNotesLocally();
+    setRecordingMessage("Transcript added to your notes. Creating a structured note...");
+    await handleSummarize();
+    setRecordingMessage("Transcript added and structured using your existing notes workflow.");
+  } catch (error) {
+    console.error("[ScribeEdge] Audio transcription failed:", error);
+    setRecordingMessage(`${errorMessage(error)} Your audio is still saved on this device.`, "error");
+  } finally {
+    transcribing = false;
+    updateRecordingControls();
+  }
+}
+
+async function restoreAudioLocally() {
+  if (!("indexedDB" in window)) {
+    setRecordingMessage("Local audio storage isn't available in this browser.", "error");
+    return;
+  }
+  try {
+    const recording = await readAudioRecording();
+    if (recording?.blob instanceof Blob) {
+      setAudioPreview(recording.blob, recording.durationSeconds || 0, recording.fileName || "lecture.webm");
+      updateRecordingControls();
+      setRecordingMessage(navigator.onLine
+        ? "Saved audio restored from this device."
+        : "Saved offline — tap Transcribe when back online");
+    }
+  } catch (error) {
+    console.error("[ScribeEdge] Could not restore audio from this device:", error);
+    setRecordingMessage("Saved audio couldn't be loaded from this device.", "error");
+  }
+}
 
 function setConnectionStatus(configured) {
   elements.connectionStatus.classList.remove("needs-setup");
@@ -423,6 +740,38 @@ async function handleSummarize() {
 elements.notes.addEventListener("input", updateInputState);
 elements.notes.addEventListener("input", saveNotesLocally);
 elements.summarizeButton.addEventListener("click", handleSummarize);
+elements.recordButton.addEventListener("click", startRecording);
+elements.pauseButton.addEventListener("click", () => {
+  if (!recorder) return;
+  if (recorder.state === "recording") {
+    elapsedSeconds += Math.floor((Date.now() - recordingStartedAt) / 1000);
+    recorder.pause();
+    window.clearInterval(recordingTimerId);
+    recordingTimerId = null;
+    setRecordingTime(elapsedSeconds);
+    setRecordingMessage("Recording paused.");
+  } else if (recorder.state === "paused") {
+    recordingStartedAt = Date.now();
+    recorder.resume();
+    recordingTimerId = window.setInterval(() => {
+      const currentSeconds = elapsedSeconds + Math.floor((Date.now() - recordingStartedAt) / 1000);
+      elements.recordingTimer.textContent = formatDuration(currentSeconds);
+    }, 250);
+    setRecordingMessage("Recording resumed.");
+  }
+  updateRecordingControls();
+});
+elements.stopButton.addEventListener("click", stopRecording);
+elements.audioFile.addEventListener("change", handleAudioUpload);
+elements.transcribeButton.addEventListener("click", handleTranscribe);
+window.addEventListener("online", () => {
+  updateRecordingControls();
+  if (savedAudio) setRecordingMessage("You're back online. Tap Transcribe when ready.");
+});
+window.addEventListener("offline", () => {
+  updateRecordingControls();
+  if (savedAudio) setRecordingMessage("Saved offline — tap Transcribe when back online");
+});
 elements.sampleButton.addEventListener("click", () => {
   elements.notes.value = SAMPLE_NOTES;
   updateInputState();
@@ -473,6 +822,7 @@ elements.downloadButton.addEventListener("click", () => {
 });
 
 const notesStorageError = restoreNotesLocally();
+restoreAudioLocally();
 const {
   takeaway: savedTakeaway,
   error: takeawayStorageError

@@ -1,4 +1,4 @@
-const CACHE_NAME = "scribeedge-shell-v1";
+const CACHE_NAME = "scribeedge-shell-v3";
 const PRECACHE_URLS = __PRECACHE_URLS__;
 
 self.addEventListener("install", (event) => {
