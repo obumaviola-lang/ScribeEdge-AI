@@ -81,7 +81,7 @@ and access controls for your deployment.
 
 ## Audio transcription API
 
-The browser can record or upload MP3, WAV, M4A, and WebM audio. To enable
+The browser can record or upload MP3, WAV, M4A, OGG, and WebM audio. To enable
 transcription, install the Python service dependencies and start the API in a
 second terminal:
 

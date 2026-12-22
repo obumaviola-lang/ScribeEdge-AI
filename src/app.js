@@ -7,7 +7,28 @@ const TAKEAWAY_STORAGE_KEY = "scribeedge-takeaway";
 const AUDIO_DATABASE_NAME = "scribeedge-audio";
 const AUDIO_STORE_NAME = "recordings";
 const AUDIO_RECORDING_KEY = "latest";
-const ACCEPTED_AUDIO_EXTENSIONS = /\.(mp3|wav|m4a|webm)$/i;
+const ACCEPTED_AUDIO_EXTENSIONS = /\.(mp3|wav|m4a|mp4|ogg|oga|webm)$/i;
+const AUDIO_MIME_TYPE_BY_EXTENSION = {
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  mp4: "audio/mp4",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  webm: "audio/webm"
+};
+const AUDIO_EXTENSION_BY_MIME_TYPE = {
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/mp4": "m4a",
+  "audio/x-m4a": "m4a",
+  "audio/ogg": "ogg",
+  "application/ogg": "ogg",
+  "audio/webm": "webm",
+  "video/webm": "webm"
+};
 const TRANSCRIPTION_API_BASE_URL =
   (import.meta.env.VITE_TRANSCRIPTION_API_BASE_URL || "").replace(/\/+$/, "");
 const SAMPLE_NOTES = `Product sync — Tuesday
@@ -156,9 +177,36 @@ function setRecordingTime(seconds) {
   elements.recordingTimer.textContent = formatDuration(seconds);
 }
 
+function normalizeAudioMimeType(mimeType) {
+  return (mimeType || "").split(";", 1)[0].trim().toLowerCase();
+}
+
+function audioExtensionForMimeType(mimeType) {
+  return AUDIO_EXTENSION_BY_MIME_TYPE[normalizeAudioMimeType(mimeType)] || "";
+}
+
+function audioMimeTypeForFileName(fileName) {
+  const extension = fileName?.match(/\.([^.]+)$/)?.[1]?.toLowerCase();
+  return AUDIO_MIME_TYPE_BY_EXTENSION[extension] || "";
+}
+
+function transcriptionFileName(fileName, mimeType) {
+  const extension = audioExtensionForMimeType(mimeType) ||
+    fileName?.match(/\.([^.]+)$/)?.[1]?.toLowerCase() ||
+    "webm";
+  const baseName = (fileName || "lecture").replace(/\.[^.]*$/, "") || "lecture";
+  return `${baseName}.${extension}`;
+}
+
 function selectRecordingMimeType() {
   if (typeof MediaRecorder.isTypeSupported !== "function") return "";
-  const mimeTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+  const mimeTypes = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/ogg;codecs=opus",
+    "audio/ogg",
+    "audio/mp4"
+  ];
   return mimeTypes.find((mimeType) => MediaRecorder.isTypeSupported(mimeType)) || "";
 }
 
@@ -175,7 +223,7 @@ async function persistRecording(blob, durationSeconds, fileName, showPreview = t
 
 async function persistCurrentChunks(showPreview = true) {
   if (!recordingChunks.length) return;
-  const mimeType = recorder?.mimeType || recordingChunks[0].type || "audio/webm";
+  const mimeType = recorder?.mimeType || recordingChunks[0].type || "";
   const blob = new Blob(recordingChunks, { type: mimeType });
   const durationSeconds = elapsedSeconds +
     (recorder?.state === "recording"
@@ -184,7 +232,7 @@ async function persistCurrentChunks(showPreview = true) {
   await persistRecording(
     blob,
     durationSeconds,
-    `lecture.${mimeType.includes("mp4") ? "m4a" : "webm"}`,
+    transcriptionFileName("lecture", mimeType),
     showPreview
   );
 }
@@ -281,7 +329,7 @@ async function handleAudioUpload(event) {
   event.currentTarget.value = "";
   if (!file) return;
   if (!ACCEPTED_AUDIO_EXTENSIONS.test(file.name)) {
-    setRecordingMessage("Choose an MP3, WAV, M4A, or WebM audio file.", "error");
+    setRecordingMessage("Choose an MP3, WAV, M4A, OGG, or WebM audio file.", "error");
     return;
   }
 
@@ -310,7 +358,17 @@ async function handleTranscribe() {
   updateRecordingControls();
   try {
     const formData = new FormData();
-    formData.append("file", savedAudio.blob, savedAudio.fileName);
+    const mimeType = savedAudio.blob.type ||
+      audioMimeTypeForFileName(savedAudio.fileName) ||
+      "audio/webm";
+    const blob = savedAudio.blob.type
+      ? savedAudio.blob
+      : new Blob([savedAudio.blob], { type: mimeType });
+    formData.append(
+      "file",
+      blob,
+      transcriptionFileName(savedAudio.fileName, mimeType)
+    );
     if (Number.isFinite(savedAudio.durationSeconds)) {
       formData.append("duration_seconds", String(savedAudio.durationSeconds));
     }

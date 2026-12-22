@@ -33,7 +33,25 @@ AUDIO_MIME_TYPES = {
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
     ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
     ".webm": "audio/webm",
+}
+AUDIO_EXTENSIONS_BY_MIME_TYPE = {
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/mp4": ".m4a",
+    "audio/ogg": ".ogg",
+    "audio/webm": ".webm",
+}
+AUDIO_MIME_TYPE_ALIASES = {
+    "application/ogg": "audio/ogg",
+    "audio/mp3": "audio/mpeg",
+    "audio/wave": "audio/wav",
+    "audio/x-m4a": "audio/mp4",
+    "audio/x-wav": "audio/wav",
+    "video/webm": "audio/webm",
 }
 
 app = FastAPI(title="ScribeEdge transcription API")
@@ -54,6 +72,43 @@ if allowed_origins:
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
+
+
+def _normalize_audio_mime_type(content_type: str | None) -> str:
+    mime_type = (content_type or "").split(";", 1)[0].strip().lower()
+    return AUDIO_MIME_TYPE_ALIASES.get(mime_type, mime_type)
+
+
+def _sniff_audio_mime_type(header: bytes) -> str | None:
+    if header.startswith(b"OggS"):
+        return "audio/ogg"
+    if header.startswith(b"\x1a\x45\xdf\xa3"):
+        return "audio/webm"
+    if header.startswith(b"RIFF") and header[8:12] == b"WAVE":
+        return "audio/wav"
+    if len(header) >= 8 and header[4:8] == b"ftyp":
+        return "audio/mp4"
+    if header.startswith(b"ID3") or (
+        len(header) >= 2 and header[0] == 0xFF and header[1] & 0xE0 == 0xE0
+    ):
+        return "audio/mpeg"
+    return None
+
+
+def _upload_details(file: UploadFile, detected_mime_type: str | None) -> str:
+    filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    filename = "".join(character for character in filename if character.isprintable())
+    filename = filename[:128] or "<missing>"
+    content_type = "".join(
+        character for character in (file.content_type or "") if character.isprintable()
+    )
+    content_type = content_type[:128] or "<missing>"
+    detected_mime_type = detected_mime_type or "<unknown>"
+    return (
+        f"Received filename={filename!r}, "
+        f"content_type={content_type!r}, "
+        f"detected_mime_type={detected_mime_type!r}."
+    )
 
 
 def _read_ebml_vint(audio_file, is_size: bool) -> int | None:
@@ -170,10 +225,7 @@ def transcribe_audio(path: Path, api_key: str, mime_type: str) -> str:
             model=TRANSCRIPTION_MODEL,
             contents=[prompt, uploaded_file],
         )
-        transcript = (response.text or "").strip()
-        if not transcript:
-            raise ValueError("The transcription service returned an empty transcript.")
-        return transcript
+        return (response.text or "").strip()
     finally:
         try:
             if uploaded_file is not None:
@@ -187,13 +239,30 @@ async def transcribe(
     file: UploadFile = File(...),
     duration_seconds: float | None = Form(default=None),
 ):
-    extension = Path(file.filename or "").suffix.lower()
-    mime_type = AUDIO_MIME_TYPES.get(extension)
+    original_extension = Path(file.filename or "").suffix.lower()
+    header = await file.read(16)
+    await file.seek(0)
+    detected_mime_type = _sniff_audio_mime_type(header)
+    candidates = (
+        detected_mime_type,
+        _normalize_audio_mime_type(file.content_type),
+        AUDIO_MIME_TYPES.get(original_extension),
+    )
+    mime_type = next(
+        (
+            candidate
+            for candidate in candidates
+            if candidate in AUDIO_EXTENSIONS_BY_MIME_TYPE
+        ),
+        None,
+    )
+    upload_details = _upload_details(file, detected_mime_type)
     if mime_type is None:
         raise HTTPException(
             status_code=415,
-            detail="Upload an MP3, WAV, M4A, or WebM audio file.",
+            detail=f"Unsupported audio format. {upload_details}",
         )
+    extension = AUDIO_EXTENSIONS_BY_MIME_TYPE[mime_type]
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise HTTPException(status_code=503, detail="Audio transcription is not configured.")
@@ -208,26 +277,35 @@ async def transcribe(
                 if total_bytes > MAX_AUDIO_SIZE_BYTES:
                     raise HTTPException(
                         status_code=413,
-                        detail=f"Audio must be no larger than {MAX_AUDIO_SIZE_MB:g} MB.",
+                        detail=(
+                            f"Audio must be no larger than {MAX_AUDIO_SIZE_MB:g} MB. "
+                            f"{upload_details}"
+                        ),
                     )
                 temporary_file.write(chunk)
 
         if total_bytes == 0:
-            raise HTTPException(status_code=400, detail="The uploaded audio file is empty.")
+            raise HTTPException(
+                status_code=400,
+                detail=f"The uploaded audio file is empty. {upload_details}",
+            )
 
         detected_duration = audio_duration_seconds(temporary_path)
         duration = detected_duration if detected_duration is not None else duration_seconds
         if duration is None or not math.isfinite(duration) or duration <= 0:
             raise HTTPException(
                 status_code=422,
-                detail="Audio duration could not be determined. Try another audio file.",
+                detail=(
+                    "Audio duration could not be determined. Try another audio file. "
+                    f"{upload_details}"
+                ),
             )
         if duration > MAX_AUDIO_DURATION_SECONDS:
             raise HTTPException(
                 status_code=413,
                 detail=(
                     "Audio must be no longer than "
-                    f"{MAX_AUDIO_DURATION_SECONDS / 60:g} minutes."
+                    f"{MAX_AUDIO_DURATION_SECONDS / 60:g} minutes. {upload_details}"
                 ),
             )
 
@@ -241,8 +319,19 @@ async def transcribe(
         except Exception as error:
             raise HTTPException(
                 status_code=502,
-                detail=f"Transcription failed: {error}",
+                detail=(
+                    f"Transcription failed ({type(error).__name__}). "
+                    f"{upload_details}"
+                ),
             ) from error
+        if not transcript:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "The transcription service returned an empty transcript. "
+                    f"{upload_details}"
+                ),
+            )
 
         return {"transcript": transcript, "duration_seconds": round(duration, 2)}
     finally:
