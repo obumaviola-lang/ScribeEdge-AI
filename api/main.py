@@ -50,6 +50,11 @@ if allowed_origins:
     )
 
 
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
 def _read_ebml_vint(audio_file, is_size: bool) -> int | None:
     first_byte = audio_file.read(1)
     if not first_byte:

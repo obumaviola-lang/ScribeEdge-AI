@@ -103,6 +103,7 @@ instruction to clean up filler words while preserving meaning. Configure
 Configure `VITE_TRANSCRIPTION_API_BASE_URL` to call a deployed API directly
 (leave it blank to use the same-origin `/api` route). For cross-origin calls,
 also set `TRANSCRIPTION_ALLOWED_ORIGINS` on FastAPI to the frontend origin.
+The deployment health check is available at `GET /api/health`.
 Alternatively, route `/api` to FastAPI through your production reverse proxy.
 The deployment target is environment-specific; apply your normal
 authentication, rate limiting, and HTTPS controls.
