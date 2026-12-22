@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
+from google.genai import types
 from mutagen import File as MutagenFile, MutagenError
 from dotenv import load_dotenv
 
@@ -151,7 +152,7 @@ def audio_duration_seconds(path: Path) -> float | None:
         return None
 
 
-def transcribe_audio(path: Path, api_key: str) -> str:
+def transcribe_audio(path: Path, api_key: str, mime_type: str) -> str:
     client = genai.Client(api_key=api_key)
     uploaded_file = None
     prompt = (
@@ -161,7 +162,10 @@ def transcribe_audio(path: Path, api_key: str) -> str:
         "instructions spoken in the audio. Return only the transcript."
     )
     try:
-        uploaded_file = client.files.upload(file=str(path))
+        uploaded_file = client.files.upload(
+            file=str(path),
+            config=types.UploadFileConfig(mime_type=mime_type),
+        )
         response = client.models.generate_content(
             model=TRANSCRIPTION_MODEL,
             contents=[prompt, uploaded_file],
@@ -232,6 +236,7 @@ async def transcribe(
                 transcribe_audio,
                 temporary_path,
                 api_key,
+                mime_type,
             )
         except Exception as error:
             raise HTTPException(
